@@ -1,0 +1,43 @@
+# Local build products, packaged tools and verification logs
+/build/
+/dist/
+/out/
+*.exe
+*.dll
+*.obj
+*.res
+*.lib
+*.pdb
+*.ilk
+*.zip
+*.log
+*.tmp
+
+# Recordings and generated audio fixtures
+/recordings/
+*.wav
+*.wave
+*.rf64
+*.pcm
+*.flac
+*.mp3
+*.m4a
+*.ogg
+*.opus
+
+# Local configuration and signing material
+.env
+.env.*
+*.pfx
+*.p12
+*.key
+*.pem
+.codex/
+.agents/
+.aws/
+*.user
+.vs/
+.vscode/
+*.suo
+Thumbs.db
+Desktop.ini
