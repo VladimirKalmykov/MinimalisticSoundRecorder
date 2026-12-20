@@ -102,6 +102,106 @@ public:
     }
 };
 
+// Capture endpoints stream continuously. The device counts native samples, but
+// QPC may advance in coarse bursts (Bluetooth hands-free, for example).
+// All time arguments below are in output frames, except the device counter.
+class MicrophoneClock {
+    bool started = false, haveCounter = false, haveCandidate = false;
+    uint64_t next = 0, candidate = 0;
+    Frame previousStamp = 0, previousArrival = 0;
+    unsigned previousCount = 0;
+
+    // Estimate phase over half a second. Keep the first window's average
+    // timestamp bias (first packet need not be at the centre of a jitter cycle).
+    double window = 0, arrivals = 0, weight = 0, total = 0;
+    double bias = 0, correction = 0;
+    bool calibrated = false;
+
+    void track(double phase, double late, double duration, bool estimated) {
+        // Prefer hardware timestamps. If there are none for an entire window,
+        // use averaged delivery times rather than hold a stale rate indefinitely.
+        arrivals += std::clamp(late, -rate*.025, rate*.025) * duration;
+        window += duration;
+        if (!estimated) {
+            total += std::clamp(phase, -rate*.025, rate*.025) * duration;
+            weight += duration;
+        }
+        if (window < rate*.5) return;
+        double mean = weight ? total/weight : arrivals/window;
+        total = weight = window = arrivals = 0;
+        if (!calibrated) {
+            bias = std::clamp(mean, -rate*.012, rate*.012);
+            calibrated = true;
+        }
+        // A two-second phase servo, capped at 2000 ppm. The dead band filters
+        // residual sampling noise, not packet placement or lost-frame detection.
+        double err = mean - bias;
+        correction = std::abs(err) < rate*.0004 ? 0 : std::clamp(err/(2*rate), -.002, .002);
+    }
+public:
+    struct Plan { bool duplicate; Frame gap; double adjust; };
+
+    Plan observe(unsigned hz, unsigned count, uint64_t device, Frame at,
+                 Frame arrival, double expected, bool discontinuity, bool estimated) {
+        const double scale = double(rate)/hz;
+        const double duration = count*scale;
+        const double phase = at-expected;
+        const double late = arrival-expected;
+        const bool validPosition = device <= uint64_t(INT64_MAX);
+        const bool usable = !estimated && validPosition;
+        const bool aligned = usable && haveCounter && device==next;
+        // Do not lose fresh samples when a driver sticks at position zero or
+        // repeats a timestamp. A replay must repeat both coordinates, immediately.
+        if (usable && haveCounter && !discontinuity && count==previousCount &&
+            device+count==next && at==previousStamp && arrival-previousArrival<duration*.5)
+            return {true,0,0};
+
+        Frame gap = 0;
+        if (started) {
+            // Only believe a forward jump when it fits the time observations.
+            // Subtraction is unsigned and bounded before converting to frames.
+            if (validPosition && haveCounter && device>next && device-next<=uint64_t(hz)*6) {
+                double missing = (device-next)*scale;
+                bool supported = estimated
+                    ? discontinuity && late>=missing*.5 && std::abs(late-missing)<=rate*.015
+                    : std::abs(phase-missing)<=rate*.015 &&
+                      (discontinuity || phase>=missing*.5 || late>=missing);
+                if (supported)
+                    gap = Frame(std::llround(missing));
+            }
+            // A reset/flag can destroy the device delta. Require independent
+            // wall-clock evidence before inserting silence based on QPC alone.
+            // With intact positions only a sustained outage warrants a new anchor.
+            const double threshold = (discontinuity || !aligned) ? rate*.008 : rate*.050;
+            if (!gap && !estimated && phase>=threshold && late>=threshold &&
+                phase<=late+rate*.015)
+                gap = Frame(std::llround(phase));
+            if (!gap && estimated && late >= (discontinuity ? rate*.050 : rate*.200))
+                gap = Frame(std::llround(late));
+        }
+
+        // Advance the predicted counter even for a corrupt packet. Accept a
+        // reset to another origin after two consecutive positions agree.
+        if (usable && (!haveCounter || aligned || gap || (haveCandidate && device==candidate))) {
+            next = device+count;
+            haveCounter = true;
+            haveCandidate = false;
+        } else {
+            if (gap) haveCounter = false;
+            if (haveCounter) next += count;
+            haveCandidate = usable;
+            if (usable) candidate = device+count;
+        }
+        previousStamp = at;
+        previousCount = usable ? count : 0;
+        previousArrival = arrival;
+        started = true;
+        if (gap) weight = total = window = arrivals = 0;
+        track(phase-gap,late-gap,duration,estimated);
+        return {false,gap,correction};
+    }
+};
+
 // Streaming polyphase windowed sinc. Lookahead crosses packet boundaries, but
 // never a gap. Each endpoint has its own clock and filter state.
 class Input {
@@ -113,6 +213,7 @@ class Input {
     Frame index = 0;
     double position = 0, step = 1;
     bool active = false;
+    MicrophoneClock mic;
 
     void render(Timeline& dst, bool tail) {
         int end = static_cast<int>(samples.size());
@@ -140,10 +241,28 @@ class Input {
             }
         }
     }
+    double nextFrame() const {
+        return index + (samples.size() - position) / (double(fmt.hz)/rate);
+    }
+    void begin(Frame at) {
+        active = true;
+        index = at;
+        samples.assign(wing, {});
+        position = wing;
+        step = double(fmt.hz)/rate;
+    }
+    void append(Timeline& dst, const uint8_t* bytes, unsigned count) {
+        auto stride = fmt.channels * (fmt.bits/8);
+        if (bytes) for (unsigned i=0; i<count; ++i)
+            samples.push_back(fmt.read(bytes + i*stride));
+        else samples.resize(samples.size()+count);
+        render(dst, false);
+    }
 public:
     void setup(Format f) {
         fmt = f;
         active = false;
+        mic = {};
         table.resize(phases+1);
         const double cutoff = std::min(1., double(rate)/f.hz);
         constexpr double pi = 3.141592653589793;
@@ -165,8 +284,29 @@ public:
         if (active) render(dst, true);
         active = false;
         samples.clear();
+        mic = {};
     }
 
+    // For microphones, keep one continuous filter and output cursor until a
+    // confirmed loss. Never rewind the cursor to a jittery packet timestamp.
+    void pushMic(Timeline& dst, const uint8_t* bytes, unsigned count, Frame at,
+                 uint64_t device, bool discontinuity, bool estimated, Frame arrival) {
+        if (!count) return;
+        if (!active) begin(estimated ? arrival : at);
+        const double expected = nextFrame();
+        auto plan = mic.observe(fmt.hz,count,device,at,arrival,expected,discontinuity,estimated);
+        if (plan.duplicate) return;
+        if (plan.gap) {
+            render(dst,true);
+            begin(std::max(index,Frame(std::llround(expected))+plan.gap));
+        }
+        const double nominal = double(fmt.hz)/rate;
+        const double alpha = 1.-std::exp(-double(count)/(.25*fmt.hz));
+        step += alpha*(nominal*(1.-plan.adjust)-step);
+        append(dst,bytes,count);
+    }
+
+    // Loopback may produce no packets at all during idle intervals.
     // 'at' is the first sample in output frames, relative to the record click.
     // Null bytes are an explicit silent packet. Timestamps that a driver flags
     // unreliable may be estimated from arrival time on the first packet.
@@ -174,25 +314,16 @@ public:
               bool discontinuity=false, bool estimated=false) {
         if (!count) return;
         const double nominal = double(fmt.hz) / rate;
-        double expected = index + (samples.size() - position) / nominal;
-        double error = at - expected;
+        double error = at - nextFrame();
         if (active && (discontinuity || std::abs(error) > (estimated ? 2400 : 120))) finish(dst);
         if (!active) {
-            active = true;
-            index = at;
-            samples.assign(wing, {});
-            position = wing;
-            step = nominal;
+            begin(at);
         } else if (!estimated) {
             // Correct small clock drift gradually instead of inserting clicks.
             double adjust = std::abs(error)<2 ? 0 : std::clamp(error / rate, -.001, .001);
             step = .97*step + .03*nominal*(1-adjust);
         }
-        auto stride = fmt.channels * (fmt.bits/8);
-        if (bytes) for (unsigned i=0; i<count; ++i)
-            samples.push_back(fmt.read(bytes + i*stride));
-        else samples.resize(samples.size()+count);
-        render(dst, false);
+        append(dst,bytes,count);
     }
 };
 } // namespace audio

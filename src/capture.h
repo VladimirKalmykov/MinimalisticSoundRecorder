@@ -95,6 +95,7 @@ class Stream {
     ComPtr<IAudioCaptureClient> capture;
     audio::Input input;
     unsigned hz = 0;
+    bool microphone = false;
 public:
     void open(EDataFlow flow, const wstring& id) {
         auto d = endpoint(flow,id);
@@ -119,6 +120,7 @@ public:
               (tag == WAVE_FORMAT_IEEE_FLOAT && bits==32)))
             throw AUDCLNT_E_UNSUPPORTED_FORMAT;
         input.setup({hz,raw->nChannels,bits,mask,tag==WAVE_FORMAT_IEEE_FLOAT});
+        microphone = flow==eCapture;
         DWORD flags = flow==eRender ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0;
         check(client->Initialize(AUDCLNT_SHAREMODE_SHARED,flags,audio::ticks/5,0,raw,nullptr));
         check(client->GetService(IID_PPV_ARGS(&capture)));
@@ -131,16 +133,21 @@ public:
             BYTE* data = nullptr;
             UINT32 count = 0;
             DWORD flags = 0;
-            UINT64 stamp = 0;
-            HRESULT hr = capture->GetBuffer(&data,&count,&flags,nullptr,&stamp);
+            UINT64 stamp = 0, device = 0;
+            HRESULT hr = capture->GetBuffer(&data,&count,&flags,microphone ? &device : nullptr,&stamp);
             check(hr);
             if (!count || hr == AUDCLNT_S_BUFFER_EMPTY) break;
             int64_t now = clockTime();
             bool estimated = (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) ||
                 !stamp || int64_t(stamp) > now+audio::ticks/4 || int64_t(stamp) < now-audio::ticks*2;
-            int64_t at = estimated ? now-count*audio::ticks/hz : int64_t(stamp);
-            input.push(timeline,(flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : data,
-                count,audio::frames(at-start),(flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)!=0,estimated);
+            const Frame arrival = audio::frames(now-start-count*audio::ticks/hz);
+            const Frame at = estimated ? arrival : audio::frames(int64_t(stamp)-start);
+            const bool discontinuity = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)!=0;
+            const BYTE* samples = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : data;
+            if (microphone)
+                input.pushMic(timeline,samples,count,at,device,discontinuity,estimated,arrival);
+            else
+                input.push(timeline,samples,count,at,discontinuity,estimated);
             check(capture->ReleaseBuffer(count));
         }
     }

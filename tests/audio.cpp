@@ -112,7 +112,8 @@ static void soundTest() {
         if ((k>=25 && k<130) || (k>=200 && k<240))
             loop.push(t,reinterpret_cast<uint8_t*>(left.data()),441,k*480);
         if (k>=80 && k<175)
-            mic.push(t,k<170 ? reinterpret_cast<uint8_t*>(voice.data()) : nullptr,160,k*480);
+            mic.pushMic(t,k<170 ? reinterpret_cast<uint8_t*>(voice.data()) : nullptr,
+                        160,k*480,(k-80)*160,false,false,k*480);
         t.flush(k*480-9600,write);
     }
     loop.finish(t); mic.finish(t);
@@ -136,6 +137,123 @@ static void soundTest() {
     assert(!clip.save(fs::absolute(L"build/missing-dir/test.wav").wstring()));
     assert(clip.read(0,data.data(),3*rate));
     std::cout << "PASS 44.1 kHz stereo float + 16 kHz mono PCM, delays, gaps, silence, WAV, retry\n";
+}
+
+// Reconstructed timing, not a device trace. 160 samples of uninterrupted
+// 16 kHz mono per packet, but Bluetooth timestamps arrive on an 8 ms grid.
+static Frame jitteredTime(int k) {
+    constexpr int offsets[]={0,8,16,24,32,40,56,64,72,88,96,104};
+    return (120LL*(k/12)+offsets[k%12])*48;
+}
+
+static void micTimingTest() {
+    enum Scenario { Regular, Bluetooth, BadMetadata, Missing, Disconnected };
+    auto run=[](Scenario scenario) {
+        Timeline t;
+        Input mic;
+        Format format{16000,1,16,0,false};
+        mic.setup(format);
+        std::vector<int16_t> pcm;
+        auto write=[&](const int16_t* p,int n) { pcm.insert(pcm.end(),p,p+2*n); };
+        for (int k=0;k<345;++k) {
+            std::array<int16_t,160> data;
+            for (int i=0;i<160;++i)
+                data[i]=int16_t(std::lround(7500*std::sin(2*3.141592653589793*500*(160*k+i)/16000+.37)));
+            const auto* p=reinterpret_cast<const uint8_t*>(data.data());
+            Frame arrival=k*480, at=scenario==Bluetooth ? jitteredTime(k) : arrival;
+            uint64_t pos=k*160;
+            bool flag=false, estimated=false;
+            if (scenario==BadMetadata) {
+                if (k==0 || k==13) { estimated=true; at=0; pos=UINT64_MAX; }
+                if (k==23) pos-=160;                    // repeated counter, new audio
+                if (k==31) at-=480;                     // repeated QPC, new audio
+                if (k==37) pos+=16000;                  // corrupt forward leap
+                if (k==38) pos=UINT64_MAX;
+                if (k>=42 && k<55) pos=0;               // stuck counter
+                if (k>=55) pos=(k-55)*160;              // reset to a new origin
+                if (k==55 || k==120) flag=true;
+                if (k>=180 && k<240) estimated=true;
+            }
+            if (scenario==Missing) {
+                if (k>=100 && k<103) continue;          // unflagged loss
+                if (k==170) continue;                   // flagged loss
+                if (k==171) flag=true;
+                if (k>=220 && k<225) p=nullptr;         // actual SILENT packets
+                if (k>=260 && k<262) continue;
+                if (k==262) { estimated=flag=true; at=0; } // flagged loss, no QPC
+            }
+            if (scenario==Disconnected) {
+                if (k==80) mic.finish(t);               // microphone switched off
+                if (k>=80 && k<150) continue;
+                if (k==150) mic.setup(format);
+                if (k>=150) pos=(k-150)*160;
+                if (k>=270 && k<277) continue;
+                if (k>=277) pos=(k-277)*160;            // dropout plus counter reset
+                if (k==277) flag=true;
+            }
+            mic.pushMic(t,p,160,at,pos,flag,estimated,arrival);
+            if (scenario==BadMetadata && k==17)
+                mic.pushMic(t,p,160,at,pos,false,false,arrival+1); // same packet twice
+            t.flush(arrival+480-rate/5,write);
+        }
+        mic.finish(t);
+        t.flush(345*480,write);
+        assert(pcm.size()==345*480*2);
+        return pcm;
+    };
+    const auto regular=run(Regular);
+    assert(run(Bluetooth)==regular);
+    assert(run(BadMetadata)==regular);
+    const auto missing=run(Missing), switched=run(Disconnected);
+    for (int k=0;k<345;++k) {
+        bool lost=(k>=100 && k<103) || k==170 || (k>=220 && k<225) || (k>=260 && k<262);
+        bool off=(k>=80 && k<150) || (k>=270 && k<277);
+        // Ignore the finite impulse response at the true silence boundaries.
+        for (int i=60;i<420;++i) {
+            int j=2*(480*k+i);
+            assert(missing[j]==(lost?0:regular[j]));
+            assert(switched[j]==(off?0:regular[j]));
+        }
+    }
+    std::cout<<"PASS microphone jitter identical to regular PCM, replay, bad clocks, gaps, mute and reopen\n";
+}
+
+static void micDriftTest(double skew, bool noQpc=false) {
+    // 90 s of native samples with one level marker per device second.
+    // Compare actual output transitions with the reference (system) clock.
+    Input mic;
+    mic.setup({16000,1,16,0,false});
+    Timeline t;
+    Frame out=0;
+    int markers=0;
+    bool high=false;
+    double worst=0, last=0;
+    auto write=[&](const int16_t* data,int n) {
+        for (int i=0;i<n;++i,++out) {
+            assert(data[i*2]>1500); // no hole within this continuous signal
+            bool raised=data[i*2]>9000;
+            if (raised && !high) {
+                last=out-markers*double(rate)*(1+skew);
+                worst=std::max(worst,std::abs(last));
+                ++markers;
+            }
+            high=raised;
+        }
+    };
+    for (int k=0;k<9000;++k) {
+        std::array<int16_t,160> data;
+        data.fill(k%100?5000:13000);
+        Frame drift=Frame(std::llround(k*480*skew));
+        Frame arrival=k*480+drift;
+        mic.pushMic(t,reinterpret_cast<const uint8_t*>(data.data()),160,
+                    noQpc ? 0 : jitteredTime(k)+drift,k*160,false,noQpc,arrival);
+        t.flush(arrival-rate/5,write);
+    }
+    mic.finish(t);
+    t.flush(Frame(std::llround(89.5*rate*(1+skew))),write);
+    std::cout<<(noQpc?"No QPC, drift ":"Drift ")<<skew*1e6<<" ppm: "<<markers<<" markers, worst "<<worst/48
+             <<" ms, final "<<last/48<<" ms\n";
+    assert(markers==90 && worst<rate*.0025);
 }
 
 static void extraTest() {
@@ -202,6 +320,10 @@ int main() {
     timeTest();
     workerTest();
     soundTest();
+    micTimingTest();
+    micDriftTest(.0005);
+    micDriftTest(-.0005);
+    micDriftTest(.0005,true);
     extraTest();
     longFile();
     return 0;
